@@ -45,7 +45,7 @@ rust_test {
         "libsecretkeeper_comm.defaults",
         "rdroidtest.defaults",
     ],
-    srcs: ["tests/tests.rs"],
+    srcs: ["tests/*.rs"],
     test_suites: ["general-tests"],
     rustlibs: [
         "libsecretkeeper_comm_nostd",
