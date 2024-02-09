@@ -17,6 +17,12 @@
 //! It encapsulates the Cryptography! AuthgraphKeyExchange is triggered on creation of a session
 //! and the messages is encrypted/decrypted using the shared keys.
 
+mod authgraph_dev;
+pub mod dice;
+
+use crate::authgraph_dev::AgDevice;
+use crate::dice::OwnedDiceArtifactsWithExplicitKey;
+
 use authgraph_boringssl as boring;
 use authgraph_core::keyexchange as ke;
 use authgraph_core::key;
@@ -28,6 +34,7 @@ use android_hardware_security_authgraph::aidl::android::hardware::security::auth
 };
 use coset::{CborSerializable, CoseEncrypt0};
 use secretkeeper_core::cipher;
+use secretkeeper_comm::data_types::SeqNum;
 use secretkeeper_comm::wire::ApiError;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,35 +46,79 @@ pub struct SkSession {
     encryption_key: key::AesKey,
     decryption_key: key::AesKey,
     session_id: Vec<u8>,
+    // We allow seq numbers to be 0 to u64::MAX-1, increment beyond that fails
+    // Sequence number for next outgoing message encryption.
+    seq_num_outgoing: SeqNum,
+    // Sequence number for decrypting the next incoming message.
+    seq_num_incoming: SeqNum,
 }
 
 impl SkSession {
     /// Create a new Secretkeeper session. This triggers an AuthgraphKeyExchange protocol with a
     /// local `source` and remote `sink`.
-    pub fn new(sk: binder::Strong<dyn ISecretkeeper>) -> Result<Self, Error> {
-        let ([encryption_key, decryption_key], session_id) = authgraph_key_exchange(sk.clone())?;
-        Ok(Self { sk, encryption_key, decryption_key, session_id })
+    pub fn new(
+        sk: binder::Strong<dyn ISecretkeeper>,
+        dice: &OwnedDiceArtifactsWithExplicitKey,
+    ) -> Result<Self, Error> {
+        let ag_dev = Rc::new(RefCell::new(AgDevice::new(dice)?));
+        let ([encryption_key, decryption_key], session_id) =
+            authgraph_key_exchange(sk.clone(), ag_dev.clone())?;
+        Ok(Self {
+            sk,
+            encryption_key,
+            decryption_key,
+            session_id,
+            seq_num_outgoing: SeqNum::new(),
+            seq_num_incoming: SeqNum::new(),
+        })
     }
 
     /// Wrapper around `ISecretkeeper::processSecretManagementRequest`. This additionally handles
     /// encryption and decryption.
-    pub fn secret_management_request(&self, req_data: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn secret_management_request(&mut self, req_data: &[u8]) -> Result<Vec<u8>, Error> {
         let aes_gcm = boring::BoringAes;
         let rng = boring::BoringRng;
+        let req_aad = self.seq_num_outgoing.get_then_increment()?;
         let request_bytes = cipher::encrypt_message(
             &aes_gcm,
             &rng,
             &self.encryption_key,
             &self.session_id,
             req_data,
+            &req_aad,
         )
         .map_err(Error::CipherError)?;
 
         let response_bytes = self.sk.processSecretManagementRequest(&request_bytes)?;
 
         let response_encrypt0 = CoseEncrypt0::from_slice(&response_bytes)?;
-        cipher::decrypt_message(&aes_gcm, &self.decryption_key, &response_encrypt0)
-            .map_err(Error::CipherError)
+        let expected_res_aad = self.seq_num_incoming.get_then_increment()?;
+        cipher::decrypt_message(
+            &aes_gcm,
+            &self.decryption_key,
+            &response_encrypt0,
+            &expected_res_aad,
+        )
+        .map_err(Error::CipherError)
+    }
+
+    /// Get the encryption key corresponding to the session. Note on usage: This (along with other
+    /// getters [`decryption_key()`] & [`session_id()`]) can be used for custom encrypting requests
+    /// (for ex, with different aad, instead of using [`secret_management_request`] method.
+    /// In that case, seq_num_outgoing & seq_num_incoming will be out of sync. Recommended use for
+    /// testing only.
+    pub fn encryption_key(&self) -> &key::AesKey {
+        &self.encryption_key
+    }
+
+    /// Get the decryption key corresponding to the session.
+    pub fn decryption_key(&self) -> &key::AesKey {
+        &self.decryption_key
+    }
+
+    /// Get the session_id.
+    pub fn session_id(&self) -> &[u8] {
+        &self.session_id
     }
 }
 
@@ -84,6 +135,25 @@ pub enum Error {
     CoseError(coset::CoseError),
     /// Unexpected item encountered (got, want).
     UnexpectedItem(&'static str, &'static str),
+    /// The set of errors from secretkeeper_comm library.
+    SkCommError(secretkeeper_comm::data_types::error::Error),
+}
+
+impl std::error::Error for Error {}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::BinderStatus(e) => write!(f, "Binder error {e:?}"),
+            Self::AuthgraphError(e) => write!(f, "Local Authgraph instance error {e:?}"),
+            Self::CipherError(e) => write!(f, "Error in encryption/decryption of packets {e:?}"),
+            Self::CoseError(e) => write!(f, "Errors originating in the coset library {e:?}"),
+            Self::UnexpectedItem(got, want) => {
+                write!(f, "Unexpected item - Got:{got}, Expected:{want}")
+            }
+            Self::SkCommError(e) => write!(f, "secretkeeper_comm error: {e:?}"),
+        }
+    }
 }
 
 impl From<authgraph_core::error::Error> for Error {
@@ -104,17 +174,22 @@ impl From<coset::CoseError> for Error {
     }
 }
 
+impl From<secretkeeper_comm::data_types::error::Error> for Error {
+    fn from(e: secretkeeper_comm::data_types::error::Error) -> Self {
+        Self::SkCommError(e)
+    }
+}
+
 /// Perform AuthGraph key exchange, returning the session keys and session ID.
 fn authgraph_key_exchange(
     sk: binder::Strong<dyn ISecretkeeper>,
+    ag_dev: Rc<RefCell<AgDevice>>,
 ) -> Result<([key::AesKey; 2], Vec<u8>), Error> {
     let sink = sk.getAuthGraphKe()?;
     let mut source = ke::AuthGraphParticipant::new(
         boring::crypto_trait_impls(),
-        // TODO(b/291213394): Don't use test device implementation, implement the trait!
-        Rc::new(RefCell::new(boring::test_device::AgDevice::default())),
-        // Each SkSession supports only 1 open Authgraph session.
-        1,
+        ag_dev,
+        1, // Each SkSession supports only 1 open Authgraph session.
     )?;
     key_exchange(&mut source, sink)
 }
@@ -163,7 +238,7 @@ fn key_exchange(
         .try_into()
         .map_err(|_| Error::UnexpectedItem("Array", "Array of size 2"))?;
 
-    Ok((decrypted_shared_keys_array, sink_info.sessionId))
+    Ok((decrypted_shared_keys_array, source_info.session_id))
 }
 
 fn build_plain_pub_key(pub_key: &Option<Vec<u8>>) -> Result<PubKey, Error> {
@@ -187,3 +262,6 @@ fn vec_to_identity(data: &[u8]) -> Identity {
 fn vec_to_signature(data: &[u8]) -> SessionIdSignature {
     SessionIdSignature { signature: data.to_vec() }
 }
+
+#[cfg(test)]
+rdroidtest::test_main!();

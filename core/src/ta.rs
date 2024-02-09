@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-//! Implementation of a SecretKeeper trusted application (TA).
+//! Implementation of a Secretkeeper trusted application (TA).
 
 use crate::cipher;
 use crate::store::{KeyValueStore, PolicyGatedStorage};
@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use authgraph_core::ag_err;
 use authgraph_core::error::Error;
 use authgraph_core::key::{
-    AesKey, CertChain, EcSignKey, EcVerifyKey, Identity, IdentityVerificationDecision,
+    AesKey, CertChain, EcSignKey, Identity, IdentityVerificationDecision,
     EXPLICIT_KEY_DICE_CERT_CHAIN_VERSION, IDENTITY_VERSION,
 };
 use authgraph_core::traits::{AesGcm, CryptoTraitImpl, Device, EcDsa, Rng, Sha256};
@@ -41,30 +41,19 @@ use secretkeeper_comm::data_types::{
         StoreSecretRequest, StoreSecretResponse,
     },
     response::Response,
-    Id,
+    Id, SeqNum,
 };
 use secretkeeper_comm::wire::{
     AidlErrorCode, ApiError, PerformOpReq, PerformOpResponse, PerformOpSuccessRsp, SecretId,
 };
+
+pub mod bootloader;
 
 /// Current Secretkeeper version.
 const CURRENT_VERSION: u64 = 1;
 
 /// Maximum number of live session keys.
 const MAX_SESSIONS: usize = 32;
-
-// TODO: Remove the hypothetical dice chain, we will need dice chain, alongwith secrets for
-// signing it for testing.
-// Developer note: I've got this chain by patching libdice_policy such that it dumps the
-// dice_policy corresponding to a hypothetical dice_chain (which is hard-coded input in
-// VTS secretkeeper_test_client.rs)
-const HYPOTHETICAL_DICE_CHAIN: [u8; 66] = [
-    0x82, 0xA1, 0x01, 0x00, 0x84, 0x40, 0xA0, 0x58, 0x34, 0xA3, 0x01, 0x73, 0x74, 0x65, 0x73, 0x74,
-    0x69, 0x6E, 0x67, 0x5F, 0x64, 0x69, 0x63, 0x65, 0x5F, 0x70, 0x6F, 0x6C, 0x69, 0x63, 0x79, 0x02,
-    0x74, 0x75, 0x6E, 0x63, 0x6F, 0x6E, 0x73, 0x74, 0x72, 0x61, 0x69, 0x6E, 0x65, 0x64, 0x5F, 0x73,
-    0x74, 0x72, 0x69, 0x6E, 0x67, 0x03, 0x46, 0xA1, 0x18, 0x64, 0x19, 0xE9, 0x75, 0x44, 0x64, 0x64,
-    0x65, 0x66,
-];
 
 /// Macro to build an [`ApiError`] instance.
 /// E.g. use: `aidl_err!(InternalError, "some {} format", arg)`.
@@ -90,13 +79,13 @@ pub struct SecretkeeperTa {
     per_boot_key: AesKey,
 
     /// The signing key corresponding to the leaf of the Secretkeeper identity DICE chain.
-    identity_sign_key: Option<EcSignKey>,
+    identity_sign_key: EcSignKey,
 
     /// Secretkeeper identity.
-    identity: Option<Identity>,
+    identity: Identity,
 
-    /// Current session keys.
-    session_keys: VecDeque<SessionKeyInfo>,
+    /// Current sessions.
+    session_artifacts: VecDeque<SessionArtifacts>,
 
     /// Storage of secrets (& sealing policy)
     store: PolicyGatedStorage,
@@ -107,6 +96,7 @@ impl SecretkeeperTa {
     pub fn new(
         ag_impls: &mut CryptoTraitImpl,
         storage_impl: Box<dyn KeyValueStore>,
+        identity_curve: iana::EllipticCurve,
     ) -> Result<Self, SkInternalError> {
         // Create a per-boot-key for AuthGraph to use.
         let aes_gcm = ag_impls.aes_gcm.box_clone();
@@ -116,18 +106,16 @@ impl SecretkeeperTa {
             SkInternalError::UnexpectedError
         })?;
 
-        // TODO: replace with actual Secretkeeper identity and signing key.
-        let (priv_key, pub_key) =
-            authgraph_boringssl::ec::create_p256_key_pair(iana::Algorithm::ES256).map_err(|e| {
-                error!("Failed to generate P-256 keypair: {e:?}");
+        let (identity_sign_key, pub_key) =
+            ag_impls.ecdsa.generate_key(identity_curve).map_err(|e| {
+                error!("Failed to generate {identity_curve:?} keypair: {e:?}");
                 SkInternalError::UnexpectedError
             })?;
-        let identity_sign_key = EcSignKey::P256(priv_key);
         let identity = Identity {
             version: IDENTITY_VERSION,
             cert_chain: CertChain {
                 version: EXPLICIT_KEY_DICE_CERT_CHAIN_VERSION,
-                root_key: EcVerifyKey::P256(pub_key),
+                root_key: pub_key,
                 dice_cert_chain: None,
             },
             policy: None,
@@ -138,11 +126,43 @@ impl SecretkeeperTa {
             aes_gcm,
             rng,
             per_boot_key,
-            identity_sign_key: Some(identity_sign_key),
-            identity: Some(identity),
-            session_keys: VecDeque::new(),
+            identity_sign_key,
+            identity,
+            session_artifacts: VecDeque::new(),
             store,
         })
+    }
+
+    /// Process a single serialized request from the bootloader, returning a serialized response
+    /// (even on failure).
+    pub fn process_bootloader(&self, req_data: &[u8]) -> Vec<u8> {
+        use bootloader as bl;
+        let req = match bl::Request::from_slice(req_data) {
+            Ok(req) => req,
+            Err(e) => {
+                error!("Failed to deserialize bootloader request: {e:?}");
+                return bl::Response::Error(bl::OpCode::Unknown, bl::ErrorCode::CborFailure)
+                    .into_vec();
+            }
+        };
+        let rsp = match req {
+            bl::Request::GetIdentityKey => {
+                let cose_key = self.identity.cert_chain.root_key.clone().get_key();
+                let cose_data = match cose_key.to_vec() {
+                    Ok(data) => data,
+                    Err(e) => {
+                        error!("Failed to serialize COSE key: {e:?}");
+                        return bl::Response::Error(
+                            bl::OpCode::GetIdentityKey,
+                            bl::ErrorCode::CborFailure,
+                        )
+                        .into_vec();
+                    }
+                };
+                bl::Response::IdentityKey(cose_data)
+            }
+        };
+        rsp.into_vec()
     }
 
     /// Process a single serialized request, returning a serialized response (even on failure).
@@ -199,9 +219,16 @@ impl SecretkeeperTa {
         self.store.delete_all().map_err(|e| aidl_err!(InternalError, "failed to delete all: {e:?}"))
     }
 
+    // "SSL added and removed here :-)"
     fn secret_management(&mut self, encrypt0: &[u8]) -> Result<Vec<u8>, ApiError> {
-        let (req, session_keys) = self.decrypt_request(encrypt0)?;
-        let result = self.process_inner(&req);
+        let encrypt0 = CoseEncrypt0::from_slice(encrypt0)
+            .map_err(|_e| aidl_err!(RequestMalformed, "malformed COSE_Encrypt0"))?;
+        let kid: &[u8; SESSION_ID_LEN] = key_id(&encrypt0)
+            .try_into()
+            .map_err(|e| aidl_err!(RequestMalformed, "session key of unexpected size: {e:?}"))?;
+        let peer_cert_chain = self.peer_cert_chain(kid)?;
+        let req = self.decrypt_request(&encrypt0, kid)?;
+        let result = self.process_inner(&req, &peer_cert_chain);
 
         // An inner failure still converts to a response message that gets encrypted.
         let rsp_data = match result {
@@ -211,10 +238,29 @@ impl SecretkeeperTa {
                 .to_vec()
                 .map_err(|_e| aidl_err!(InternalError, "failed to encode err rsp"))?,
         };
-        self.encrypt_response(&session_keys, &rsp_data)
+        self.encrypt_response(&rsp_data, kid)
     }
 
-    fn process_inner(&mut self, req: &[u8]) -> Result<Vec<u8>, SecretkeeperError> {
+    fn peer_cert_chain(&self, kid: &[u8; SESSION_ID_LEN]) -> Result<Vec<u8>, ApiError> {
+        let cert_chain = self
+            .session_artifacts
+            .iter()
+            .find_map(|info| {
+                if info.session_keys.session_id == *kid {
+                    Some(info.session_keys.peer_cert_chain.clone())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| aidl_err!(UnknownKeyId, "session info not found"))?;
+        Ok(cert_chain)
+    }
+
+    fn process_inner(
+        &mut self,
+        req: &[u8],
+        peer_cert_chain: &[u8],
+    ) -> Result<Vec<u8>, SecretkeeperError> {
         let req_packet = RequestPacket::from_slice(req).map_err(|e| {
             error!("Failed to get Request packet from bytes: {e:?}");
             SecretkeeperError::RequestMalformed
@@ -222,8 +268,8 @@ impl SecretkeeperTa {
         let rsp_packet =
             match req_packet.opcode().map_err(|_| SecretkeeperError::RequestMalformed)? {
                 Opcode::GetVersion => Self::get_version(req_packet)?,
-                Opcode::StoreSecret => self.store_secret(req_packet)?,
-                Opcode::GetSecret => self.get_secret(req_packet)?,
+                Opcode::StoreSecret => self.store_secret(req_packet, peer_cert_chain)?,
+                Opcode::GetSecret => self.get_secret(req_packet, peer_cert_chain)?,
                 _ => panic!("Unknown operation.."),
             };
         rsp_packet.to_vec().map_err(|_| SecretkeeperError::UnexpectedServerError)
@@ -241,62 +287,67 @@ impl SecretkeeperTa {
     fn store_secret(
         &mut self,
         request: RequestPacket,
+        peer_cert_chain: &[u8],
     ) -> Result<ResponsePacket, SecretkeeperError> {
         let request = StoreSecretRequest::deserialize_from_packet(request)
             .map_err(|_| SecretkeeperError::RequestMalformed)?;
-        self.store.store(
-            request.id,
-            request.secret,
-            request.sealing_policy,
-            // TODO(b/291228560): Identify the session & use the corresponding `Identity`
-            // instead of hardcoded chain.
-            &HYPOTHETICAL_DICE_CHAIN,
-        )?;
+        self.store.store(request.id, request.secret, request.sealing_policy, peer_cert_chain)?;
         let response = StoreSecretResponse {};
         Ok(response.serialize_to_packet())
     }
 
-    fn get_secret(&mut self, request: RequestPacket) -> Result<ResponsePacket, SecretkeeperError> {
+    fn get_secret(
+        &mut self,
+        request: RequestPacket,
+        peer_cert_chain: &[u8],
+    ) -> Result<ResponsePacket, SecretkeeperError> {
         let request = GetSecretRequest::deserialize_from_packet(request)
             .map_err(|_| SecretkeeperError::RequestMalformed)?;
-        let secret = self.store.get(
-            &request.id,
-            // TODO(b/291228560): Dice chain should be received during AuthgraphKeyExchange
-            // instead of being hard-coded.
-            &HYPOTHETICAL_DICE_CHAIN,
-            request.updated_sealing_policy,
-        )?;
+        let secret =
+            self.store.get(&request.id, peer_cert_chain, request.updated_sealing_policy)?;
         let response = GetSecretResponse { secret };
         Ok(response.serialize_to_packet())
     }
 
-    // "SSL added and removed here :-)"
-    fn keys_for_session(&self, session_id: &[u8; SESSION_ID_LEN]) -> Option<&SessionKeyInfo> {
-        self.session_keys.iter().find(|info| info.session_id == *session_id)
+    fn keys_for_session(
+        &mut self,
+        session_id: &[u8; SESSION_ID_LEN],
+    ) -> Option<&mut SessionArtifacts> {
+        self.session_artifacts.iter_mut().find(|info| info.session_keys.session_id == *session_id)
     }
-    fn decrypt_request(&self, req: &[u8]) -> Result<(Vec<u8>, SessionKeyInfo), ApiError> {
-        let encrypt0 = CoseEncrypt0::from_slice(req)
-            .map_err(|_e| aidl_err!(RequestMalformed, "malformed COSE_Encrypt0"))?;
-        let session_keys = self
-            .keys_for_session(&encrypt0.protected.header.key_id[..].try_into().map_err(|e| {
-                aidl_err!(RequestMalformed, "session key of unexpected size: {e:?}")
-            })?)
-            .ok_or_else(|| aidl_err!(UnknownKeyId, "session key not found"))?;
-        let payload = cipher::decrypt_message(&*self.aes_gcm, &session_keys.recv_key, &encrypt0)?;
-        Ok((payload, session_keys.clone()))
-    }
-    fn encrypt_response(
-        &self,
-        session_keys: &SessionKeyInfo,
-        rsp: &[u8],
+
+    fn decrypt_request(
+        &mut self,
+        encrypt0: &CoseEncrypt0,
+        kid: &[u8; SESSION_ID_LEN],
     ) -> Result<Vec<u8>, ApiError> {
-        cipher::encrypt_message(
-            &*self.aes_gcm,
-            &*self.rng,
-            &session_keys.send_key,
-            &session_keys.session_id,
-            rsp,
-        )
+        let session_artifacts = self
+            .keys_for_session(kid)
+            .ok_or_else(|| aidl_err!(UnknownKeyId, "session info not found"))?;
+
+        let seq_num_incoming =
+            session_artifacts.seq_num_incoming.get_then_increment().map_err(|e| {
+                aidl_err!(InternalError, "Couldn't get the expected request seq_num: {e:?}")
+            })?;
+        let recv_key: &AesKey = &session_artifacts.session_keys.recv_key.clone();
+
+        cipher::decrypt_message(self.aes_gcm.as_ref(), recv_key, encrypt0, &seq_num_incoming)
+    }
+
+    fn encrypt_response(
+        &mut self,
+        rsp: &[u8],
+        kid: &[u8; SESSION_ID_LEN],
+    ) -> Result<Vec<u8>, ApiError> {
+        let session_artifacts = self
+            .keys_for_session(kid)
+            .ok_or_else(|| aidl_err!(UnknownKeyId, "session info not found"))?;
+        let seq_num_outgoing = session_artifacts
+            .seq_num_outgoing
+            .get_then_increment()
+            .map_err(|e| aidl_err!(InternalError, "Couldn't get a seq number: {e:?}"))?;
+        let send_key: &AesKey = &session_artifacts.session_keys.send_key.clone();
+        cipher::encrypt_message(&*self.aes_gcm, &*self.rng, send_key, kid, rsp, &seq_num_outgoing)
     }
 }
 
@@ -308,22 +359,13 @@ impl Device for SecretkeeperTa {
         Ok(self.per_boot_key.clone())
     }
     fn get_identity(&self) -> Result<(Option<EcSignKey>, Identity), Error> {
-        Ok((
-            self.identity_sign_key.clone(),
-            self.identity
-                .clone()
-                .ok_or_else(|| ag_err!(InternalError, "Secretkeeper identity not available!"))?,
-        ))
+        Ok((Some(self.identity_sign_key.clone()), self.identity.clone()))
     }
-    fn get_cose_sign_algorithm(&self) -> iana::Algorithm {
+    fn get_cose_sign_algorithm(&self) -> Result<iana::Algorithm, Error> {
         match &self.identity_sign_key {
-            Some(EcSignKey::Ed25519(_)) => iana::Algorithm::EdDSA,
-            Some(EcSignKey::P256(_)) => iana::Algorithm::ES256,
-            Some(EcSignKey::P384(_)) => iana::Algorithm::ES384,
-            _ => {
-                error!("Unknown COSE_Sign algorithm");
-                iana::Algorithm::ES256
-            }
+            EcSignKey::Ed25519(_) => Ok(iana::Algorithm::EdDSA),
+            EcSignKey::P256(_) => Ok(iana::Algorithm::ES256),
+            EcSignKey::P384(_) => Ok(iana::Algorithm::ES384),
         }
     }
 
@@ -347,21 +389,30 @@ impl Device for SecretkeeperTa {
         shared_keys: &[Vec<u8>; 2],
         _sha256: &dyn Sha256,
     ) -> Result<(), Error> {
-        if self.session_keys.len() >= MAX_SESSIONS {
+        if self.session_artifacts.len() >= MAX_SESSIONS {
             warn!("Dropping oldest session key");
-            self.session_keys.pop_front();
+            self.session_artifacts.pop_front();
         }
         let send_key =
             authgraph_core::arc::decipher_arc(&self.per_boot_key, &shared_keys[0], &*self.aes_gcm)?;
         let recv_key =
             authgraph_core::arc::decipher_arc(&self.per_boot_key, &shared_keys[1], &*self.aes_gcm)?;
+        let peer_cert_chain = peer_identity
+            .cert_chain
+            .clone()
+            .to_vec()
+            .map_err(|e| ag_err!(InternalError, "Failed to encode peer's cert chain: {e:?}"))?;
 
         // We assume that the session ID is unique and not already present in `session_keys`.
-        self.session_keys.push_back(SessionKeyInfo {
-            _peer_identity: peer_identity.clone(),
-            session_id: *session_id,
-            send_key: send_key.payload.try_into()?,
-            recv_key: recv_key.payload.try_into()?,
+        self.session_artifacts.push_back(SessionArtifacts {
+            session_keys: AgSessionKeys {
+                peer_cert_chain,
+                session_id: *session_id,
+                send_key: send_key.payload.try_into()?,
+                recv_key: recv_key.payload.try_into()?,
+            },
+            seq_num_outgoing: SeqNum::new(),
+            seq_num_incoming: SeqNum::new(),
         });
         Ok(())
     }
@@ -378,9 +429,23 @@ impl Device for SecretkeeperTa {
     }
 }
 
-#[derive(Clone)]
-struct SessionKeyInfo {
-    _peer_identity: Identity,
+fn key_id(encrypted_packet: &CoseEncrypt0) -> &[u8] {
+    &encrypted_packet.protected.header.key_id
+}
+
+// In addition to `session_keys` (received from authgraph key exchange protocol), Secretkeeper
+// session maintains `sequence_numbers`. These change within session (for each message).
+// Avoid cloning!
+struct SessionArtifacts {
+    session_keys: AgSessionKeys,
+    // Sequence number to be used in next outgoing message encryption.
+    seq_num_outgoing: SeqNum,
+    // Sequence number to be used for decrypting the next incoming message.
+    seq_num_incoming: SeqNum,
+}
+
+struct AgSessionKeys {
+    peer_cert_chain: Vec<u8>,
     session_id: [u8; 32],
     send_key: AesKey,
     recv_key: AesKey,
@@ -389,11 +454,27 @@ struct SessionKeyInfo {
 /// Hand-encoded [`PerformOpResponse`] data for [`AidlErrorCode::InternalError`].
 /// Does not perform CBOR serialization (and so is suitable for error reporting if/when
 /// CBOR serialization fails).
-// TODO: add a unit test that confirms that this hand-encoded data is correct
 fn invalid_cbor_rsp_data() -> [u8; 3] {
     [
         0x82, // 2-arr
         0x02, // int, value 2
         0x60, // 0-tstr
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secretkeeper_comm::wire::{AidlErrorCode, ApiError, PerformOpResponse};
+
+    #[test]
+    fn test_invalid_data() {
+        // Cross-check that the hand-encoded invalid CBOR data matches an auto-encoded equivalent.
+        let rsp = PerformOpResponse::Failure(ApiError {
+            err_code: AidlErrorCode::InternalError,
+            msg: alloc::string::String::new(),
+        });
+        let rsp_data = rsp.to_vec().unwrap();
+        assert_eq!(rsp_data, invalid_cbor_rsp_data());
+    }
 }
