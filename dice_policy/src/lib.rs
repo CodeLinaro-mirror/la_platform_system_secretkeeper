@@ -208,7 +208,8 @@ impl DicePolicy {
     /// otherwise returns an error.
     ///
     /// For ExplicitKeyDiceCertChain CDDL see
-    /// hardware/interfaces/security/authgraph/aidl/android/hardware/security/authgraph/ExplicitKeyDiceCertChain.cddl
+    /// hardware/interfaces/security/authgraph/aidl/android/hardware/security/
+    /// authgraph/ExplicitKeyDiceCertChain.cddl
     ///
     /// TODO(b/291238565) Create a separate error module for DicePolicy mismatches.
     pub fn matches_dice_chain(&self, explicit_key_dice_chain: &[u8]) -> Result<(), Error> {
@@ -238,6 +239,87 @@ impl DicePolicy {
         }
         Ok(())
     }
+
+    /// Checks whether `updated_policy` is a monotonic update of this DICE policy.
+    /// An update is monotonic if it does not weaken or remove any existing constraints:
+    /// - For EXACT_MATCH_CONSTRAINT: the exact same constraint must exist in `updated_policy`.
+    /// - For GREATER_OR_EQUAL_CONSTRAINT: a constraint must exist on the same path in
+    ///   `updated_policy` with a value greater than or equal to the original value.
+    pub fn check_policy_update_monotonicity(
+        &self,
+        updated_policy: &DicePolicy,
+    ) -> Result<(), Error> {
+        if self.version != updated_policy.version {
+            return Err("Policy versions do not match".to_string());
+        }
+        if self.node_constraints_list.len() != updated_policy.node_constraints_list.len() {
+            return Err("Policy node constraints list lengths do not match".to_string());
+        }
+        for (i, (original_node, updated_node)) in
+            zip(self.node_constraints_list.iter(), updated_policy.node_constraints_list.iter())
+                .enumerate()
+        {
+            check_node_monotonicity(original_node, updated_node)
+                .map_err(|e| format!("Node[{i}]: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks whether the constraints in `updated_node` are a monotonic update of `original_node`.
+fn check_node_monotonicity(
+    original_node: &NodeConstraints,
+    updated_node: &NodeConstraints,
+) -> Result<(), Error> {
+    for original_constraint in original_node.0.iter() {
+        let Constraint(original_type, original_path, _) = original_constraint;
+        let updated_constraint = updated_node
+            .0
+            .iter()
+            .find(|Constraint(updated_type, updated_path, _)| {
+                updated_type == original_type && updated_path == original_path
+            })
+            .ok_or_else(|| {
+                format!("Original constraint on path {original_path:?} missing in updated policy")
+            })?;
+        check_constraint_monotonicity(original_constraint, updated_constraint)?;
+    }
+    Ok(())
+}
+
+/// Checks whether `updated_constraint` is a monotonic update of `original_constraint`.
+fn check_constraint_monotonicity(
+    original_constraint: &Constraint,
+    updated_constraint: &Constraint,
+) -> Result<(), Error> {
+    let Constraint(original_type, original_path, original_val) = original_constraint;
+    let Constraint(_, _, updated_val) = updated_constraint;
+    match *original_type {
+        EXACT_MATCH_CONSTRAINT => {
+            if original_val != updated_val {
+                return Err(format!("ExactMatch constraint on path {original_path:?} modified"));
+            }
+        }
+        GREATER_OR_EQUAL_CONSTRAINT => {
+            let original_int = value_to_integer(original_val).map_err(|e| {
+                format!("Original value on path {original_path:?} is not an integer: {e}")
+            })?;
+            let updated_int = value_to_integer(updated_val).map_err(|e| {
+                format!("Updated value on path {original_path:?} is not an integer: {e}")
+            })?;
+            if updated_int < original_int {
+                return Err(format!(
+                    "GreaterOrEqual constraint downgraded on path {original_path:?}"
+                ));
+            }
+        }
+        cons_type => {
+            return Err(format!(
+                "Invalid constraint on path {original_path:?}: unknown type {cons_type}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Matches a single node against the corresponding node constraints of the DICE policy.

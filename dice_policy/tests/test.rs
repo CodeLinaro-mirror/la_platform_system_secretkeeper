@@ -415,4 +415,89 @@ fn empty_node_constraints_deserialize_succeed() {
     assert_eq!(res.unwrap().0.len(), 0);
 }
 
+#[rdroidtest]
+fn policy_tightening_with_additional_constraints_succeeds() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec.clone()).unwrap();
+    let tightened_policy =
+        policy_for_dice_chain(&example.updated_input_dice, example.constraint_spec).unwrap();
+    assert!(original_policy.check_policy_update_monotonicity(&tightened_policy).is_ok());
+}
+
+#[rdroidtest]
+fn policy_downgrading_ge_constraint_fails() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.updated_input_dice, example.constraint_spec.clone())
+            .unwrap();
+    let downgraded_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec).unwrap();
+    let res = original_policy.check_policy_update_monotonicity(&downgraded_policy);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("GreaterOrEqual constraint downgraded"));
+}
+
+#[rdroidtest]
+fn missing_constraint_in_updated_policy_fails() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec.clone()).unwrap();
+    let subset_constraint_spec = vec![example.constraint_spec[0].clone()];
+    let updated_policy =
+        policy_for_dice_chain(&example.input_dice, subset_constraint_spec).unwrap();
+    let res = original_policy.check_policy_update_monotonicity(&updated_policy);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("missing in updated policy"));
+}
+
+#[rdroidtest]
+fn updated_policy_with_higher_version_fails_monotonicity_check() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec.clone()).unwrap();
+    let mut updated_policy = original_policy.clone();
+    updated_policy.version += 1;
+    let res = original_policy.check_policy_update_monotonicity(&updated_policy);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("Policy versions do not match"));
+}
+
+#[rdroidtest]
+fn exact_match_constraint_modified_fails() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec.clone()).unwrap();
+    let mut modified_nodes = original_policy.node_constraints_list.clone().into_vec();
+    modified_nodes[0] = NodeConstraints(Box::new([Constraint::new(
+        ConstraintType::ExactMatch as u16,
+        vec![],
+        Value::from(999u64),
+    )
+    .unwrap()]));
+    let updated_policy = DicePolicy {
+        version: original_policy.version,
+        node_constraints_list: modified_nodes.into_boxed_slice(),
+    };
+    let res = original_policy.check_policy_update_monotonicity(&updated_policy);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("ExactMatch constraint on path"));
+}
+
+#[rdroidtest]
+fn updated_policy_with_fewer_nodes_fails_monotonicity_check() {
+    let example = TestArtifacts::get_example();
+    let original_policy =
+        policy_for_dice_chain(&example.input_dice, example.constraint_spec).unwrap();
+    let mut fewer_nodes = original_policy.node_constraints_list.clone().into_vec();
+    fewer_nodes.pop();
+    let updated_policy = DicePolicy {
+        version: original_policy.version,
+        node_constraints_list: fewer_nodes.into_boxed_slice(),
+    };
+    let res = original_policy.check_policy_update_monotonicity(&updated_policy);
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("Policy node constraints list lengths do not match"));
+}
+
 rdroidtest::test_main!();
